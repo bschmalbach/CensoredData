@@ -1,0 +1,377 @@
+---
+title: "Handling threshold-censored cortisol values: real-data illustration"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE,
+                      fig.width = 10, fig.height = 7, dpi = 150)
+```
+
+# Parameters
+
+```{r parameters}
+dir.create("out", showWarnings = FALSE)
+prob_miss  <- c(.02, .04, .08, .16, .32, .64)  # percentile of the control group used as threshold
+ctrl_label <- "Kontrollgruppe"                 # name of the control group in df$Gruppe (adjust!)
+complete_ids_only <- TRUE                      # see note in "Prepare analysis data"
+alpha      <- .05                              # significance level for the decision table
+rerun_analysis <- TRUE                           # FALSE = reuse out/res_real_data_zeitpunkt.rds if it exists
+set.seed(2026)
+
+methods_names <- c("Real Data, No Missings", "Pairwise Deletion", "Listwise Deletion",
+                   "Threshold", "Threshold/2", "Threshold/sqrt2", "PMM MICE", "Tobit MICE",
+                   "Multilevel Tobit", "Lognormal Multilevel Tobit", "ROS", "Tobit Reg",
+                   "Tobit on Ranks")
+```
+
+```{r libraries}
+library(vtable)
+library(mvtnorm)
+library(tidyverse)
+library(lme4)
+library(lmerTest)
+library(MuMIn)
+library(mice)
+library(qgcomp)
+library(censReg)
+library(plm)
+library(NADA2)
+library(lmtest)
+library(mitml)
+library(maxLik)
+library(knitr)
+library(MatchIt)
+
+source("ex_functions_zeitpunkt.R")
+```
+
+# Data
+```{r sample-description-analysed}
+l_full <- read.csv("data.csv")
+
+kable(st(l_full, vars = c("Gruppe", "Geschlecht", "Alter"),
+         digits = 5, out = "return"),
+      caption = "Sample description (analysed sample: complete IDs, matched)")
+```
+
+## Complete-data model
+
+```{r complete-model}
+m0 <- lmer(outcome ~ group + Zeitpunkt + Tag + (1 | ID), l_full)
+m1 <- lmer(outcome ~ group * Zeitpunkt + Tag + (1 | ID), l_full)
+kable(as.data.frame(anova(m0, m1)), digits = 4, caption = "Likelihood-ratio test: group × Zeitpunkt")
+r.squaredGLMM(m1) - r.squaredGLMM(m0)
+```
+
+# Analysis
+
+```{r analysis-helpers}
+as_pr <- function(x) {
+  x <- suppressWarnings(as.numeric(unlist(x)))
+  if (length(x) != 2) return(c(p = NA_real_, rsq = NA_real_))
+  c(p = x[1], rsq = x[2])
+}
+
+# LRT p value and delta marginal R2 for group * Zeitpunkt vs group + Zeitpunkt (Tag in both)
+lmer_pr <- function(dat, label = "") {
+  if (all(is.na(dat$outcome))) return(c(p = NA_real_, rsq = NA_real_))
+  tryCatch({
+    full <- suppressMessages(lmer(outcome ~ group * Zeitpunkt + Tag + (1 | ID), dat))
+    null <- suppressMessages(lmer(outcome ~ group + Zeitpunkt + Tag + (1 | ID), dat))
+    c(p   = anova(full, null)[[8]][[2]],
+      rsq = (r.squaredGLMM(full) - r.squaredGLMM(null))[[1]])
+  }, error = function(e) {
+    message("lmer failed (", label, "): ", conditionMessage(e))
+    c(p = NA_real_, rsq = NA_real_)
+  })
+}
+
+# Replace censored values by lod * f and analyse
+sub_lod <- function(l, lod, f, label) {
+  l$outcome[is.na(l$outcome)] <- lod * f
+  lmer_pr(l, label)
+}
+```
+
+```{r analyse-dataset}
+analyse_dataset <- function(l_full, prob_miss) {
+  library(qgcomp)   # makes mice.impute.tobit visible to mice
+
+  #0 all data present
+  res0 <- lmer_pr(l_full, "complete")
+
+  #introduce missings (LOD = percentile of the control group, one threshold for all time points)
+  lod <- quantile(l_full$outcome[l_full$group == ctrl_label], probs = prob_miss, na.rm = TRUE)
+  l <- l_full
+  l$outcome[l$outcome < lod] <- NA
+
+  #1a pairwise deletion (lmer drops the NA rows)
+  res1a <- lmer_pr(l, "pairwise")
+
+  #1b listwise deletion (drop every ID with at least one censored value)
+  r <- l
+  r$outcome[r$ID %in% unique(r$ID[is.na(r$outcome)])] <- NA
+  res1b <- lmer_pr(r, "listwise")
+
+  #2-4 substitution
+  res2 <- sub_lod(l, lod, 1,         "LOD")
+  res3 <- sub_lod(l, lod, 1/2,       "LOD/2")
+  res4 <- sub_lod(l, lod, 1/sqrt(2), "LOD/sqrt2")
+
+  #5 multiple imputation
+  res5a <- safe_imp(impAnalysis_pmm, l, lod)
+  res5b <- safe_imp(impAnalysis,     l, lod)
+  res5c <- safe_imp(impAnalysis_2L,  l, lod)
+  res5d <- safe_imp(impAnalysis_2L_log, l, lod)   # imputes on log scale, analyses on original scale
+
+  #6 regression on order statistics
+  res6 <- safe_ros(l, lod, "ROS")
+
+  #7 Tobit regression
+  pdata <- pdata.frame(l, index = c("ID", "time"))
+  pdata$outcome[is.na(pdata$outcome)] <- lod
+  res7 <- safe_tobit(pdata, "outcome", lod, "Tobit")
+
+  #8 Tobit on ranks
+  pdata$y_rank <- rank(pdata$outcome, ties.method = "average")
+  res8 <- safe_tobit(pdata, "y_rank", min(pdata$y_rank), "TobitRank")
+
+  out <- list("Real Data, No Missings" = res0,
+              "Pairwise Deletion"      = res1a,
+              "Listwise Deletion"      = res1b,
+              "Threshold"              = res2,
+              "Threshold/2"            = res3,
+              "Threshold/sqrt2"        = res4,
+              "PMM MICE"               = res5a,
+              "Tobit MICE"             = res5b,
+              "Multilevel Tobit"       = res5c,
+              "Lognormal Multilevel Tobit" = res5d,
+              "ROS"                    = res6,
+              "Tobit Reg"              = res7,
+              "Tobit on Ranks"         = res8)
+  stopifnot(identical(names(out), methods_names))
+  out <- t(sapply(out, as_pr))
+
+  data.frame(method          = methods_names,
+             p               = unname(out[, "p"]),
+             rsq             = unname(out[, "rsq"]),
+             lod             = unname(lod),
+             prop_cens       = mean(is.na(l$outcome)),
+             prop_cens_ctrl  = mean(is.na(l$outcome[l$group == ctrl_label])),
+             prop_cens_int   = mean(is.na(l$outcome[l$group != ctrl_label])),
+             n_ids_complete  = length(unique(l$ID)) - length(unique(l$ID[is.na(l$outcome)])),
+             stringsAsFactors = FALSE)
+}
+```
+
+One analysis per percentile (this is the slow part):
+
+```{r run-analysis}
+res_file <- "out/res_real_data_zeitpunkt.rds"
+
+if (!rerun_analysis && file.exists(res_file)) {
+  res <- readRDS(res_file)
+} else {
+  res <- lapply(prob_miss, function(pm) {
+    r <- analyse_dataset(l_full, pm)
+    r$prob_miss <- pm
+    message("done: ", 100 * pm, "% percentile")
+    r
+  })
+  res <- do.call(rbind, res)
+  saveRDS(res, file = res_file)
+  write.csv(res, "out/res_real_data_zeitpunkt.csv", row.names = FALSE)
+}
+```
+
+# Results
+
+## p values and R² per method
+
+```{r tables-p-rsq}
+tab_p <- res %>%
+  mutate(method = factor(method, levels = methods_names)) %>%
+  select(method, prob_miss, p) %>%
+  pivot_wider(names_from = prob_miss, values_from = p, names_prefix = "p_")
+
+tab_rsq <- res %>%
+  mutate(method = factor(method, levels = methods_names)) %>%
+  select(method, prob_miss, rsq) %>%
+  pivot_wider(names_from = prob_miss, values_from = rsq, names_prefix = "R2_")
+
+kable(as.data.frame(tab_p),   digits = 3, caption = "p value of the group × Zeitpunkt interaction (columns: threshold percentile of the control group)")
+kable(as.data.frame(tab_rsq), digits = 3, caption = "R² (difference in marginal R²) of the group × Zeitpunkt interaction")
+```
+
+```{r comparison-data}
+pct_levels <- paste0(100 * prob_miss, "%")
+
+# df of the tested group x Zeitpunkt interaction; chi-square statistic recovered from p
+# (via log p, so very small p values do not underflow)
+df_int <- (nlevels(l_full$Zeitpunkt) - 1) * (nlevels(l_full$group) - 1)
+chisq_from_p <- function(p) {
+  out <- suppressWarnings(qchisq(log(p), df = df_int, lower.tail = FALSE, log.p = TRUE))
+  out[!is.finite(out)] <- NA_real_
+  out
+}
+
+ref <- res %>%
+  filter(method == "Real Data, No Missings") %>%
+  select(prob_miss, p_ref = p, rsq_ref = rsq)
+
+cmp <- res %>%
+  filter(method != "Real Data, No Missings") %>%
+  left_join(ref, by = "prob_miss") %>%
+  mutate(method   = factor(method, levels = methods_names[-1]),
+         pct      = factor(paste0(100 * prob_miss, "%"), levels = pct_levels),
+         sig      = p < alpha,
+         sig_ref  = p_ref < alpha,
+         decision = case_when(is.na(p)           ~ "failed",
+                              sig == sig_ref     ~ "same",
+                              !sig_ref & sig     ~ "changed: n.s. → sig.",
+                              sig_ref & !sig     ~ "changed: sig. → n.s."),
+         d_rsq    = rsq - rsq_ref,
+         mlog10p  = -log10(p),
+         d_log10p = log10(p) - log10(p_ref),
+         chisq    = chisq_from_p(p),
+         chisq_ref   = chisq_from_p(p_ref),
+         chisq_ratio = chisq / chisq_ref)
+
+ref_p   <- ref$p_ref[1]
+ref_rsq <- ref$rsq_ref[1]
+```
+
+```{r plot-setup}
+method_labels <- c("Pairwise Deletion" = "Pairwise del.",
+                   "Listwise Deletion" = "Listwise del.",
+                   "Threshold"         = "LOD",
+                   "Threshold/2"       = "LOD/2",
+                   "Threshold/sqrt2"   = "LOD/\u221A2",
+                   "PMM MICE"          = "PMM",
+                   "Tobit MICE"        = "SL Tobit MI",
+                   "Multilevel Tobit"  = "ML Tobit MI",
+                   "Lognormal Multilevel Tobit" = "ML lognormal Tobit MI",
+                   "ROS"               = "ROS",
+                   "Tobit Reg"         = "Tobit reg.",
+                   "Tobit on Ranks"    = "Tobit reg. (ranks)")
+
+family_levels <- c("Deletion", "Naive replacement", "Multiple imputation",
+                   "Regression on order statistics", "Tobit regression")
+family_of <- c("Pairwise Deletion" = family_levels[1], "Listwise Deletion" = family_levels[1],
+               "Threshold" = family_levels[2], "Threshold/2" = family_levels[2],
+               "Threshold/sqrt2" = family_levels[2],
+               "PMM MICE" = family_levels[3], "Tobit MICE" = family_levels[3],
+               "Multilevel Tobit" = family_levels[3],
+               "Lognormal Multilevel Tobit" = family_levels[3],
+               "ROS" = family_levels[4],
+               "Tobit Reg" = family_levels[5], "Tobit on Ranks" = family_levels[5])
+
+plot_df <- cmp %>%
+  mutate(label  = factor(method_labels[as.character(method)], levels = method_labels),
+         family = factor(family_of[as.character(method)], levels = family_levels),
+         panel  = factor(paste0("Threshold = ", pct, " percentile"),
+                         levels = paste0("Threshold = ", pct_levels, " percentile")))
+
+fam_col   <- c("Deletion" = "#666666", "Naive replacement" = "#0072B2",
+               "Multiple imputation" = "#D55E00",
+               "Regression on order statistics" = "#009E73",
+               "Tobit regression" = "#CC79A7")
+fam_shape <- c("Deletion" = 16, "Naive replacement" = 17, "Multiple imputation" = 15,
+               "Regression on order statistics" = 18, "Tobit regression" = 1)
+```
+
+## Evidence for the interaction compared with the complete data
+
+Reference (complete data): p = `r signif(ref_p, 3)` (−log₁₀ p = `r round(-log10(ref_p), 2)`, χ²(`r df_int`) = `r round(chisq_from_p(ref_p), 2)`).
+
+**Δlog₁₀ p** = log₁₀ p(method) − log₁₀ p(complete data), i.e. the difference in orders of magnitude: +1 means the evidence is ten times weaker than with complete data, negative values mean it is stronger. **χ² ratio** = χ² of the method divided by χ² of the complete data, with χ² recovered from p at `r df_int` df; a ratio of 0.7 means about 70% of the evidence is retained. For the MICE methods the p values come from a pooled test, so the χ² conversion is approximate.
+
+```{r p-compare-table}
+col_order <- as.vector(rbind(paste(pct_levels, "Δlog10 p"), paste(pct_levels, "χ² ratio")))
+
+tab_pcmp <- cmp %>%
+  select(method, pct, d_log10p, chisq_ratio) %>%
+  pivot_longer(c(d_log10p, chisq_ratio), names_to = "stat", values_to = "value") %>%
+  mutate(stat = ifelse(stat == "d_log10p", "Δlog10 p", "χ² ratio"),
+         col  = paste(pct, stat)) %>%
+  select(method, col, value) %>%
+  pivot_wider(names_from = col, values_from = value) %>%
+  select(method, all_of(col_order)) %>%
+  mutate(method = as.character(method))
+
+kable(as.data.frame(tab_pcmp), digits = 2,
+      caption = "Evidence compared with the complete data: Δlog10 p (positive = weaker) and χ² ratio (1 = same evidence)")
+```
+
+```{r p-compare-plot}
+ggplot(plot_df, aes(x = label, y = mlog10p, colour = family, shape = family)) +
+  geom_hline(yintercept = -log10(ref_p), colour = "grey30") +
+  geom_hline(yintercept = -log10(alpha), colour = "grey30", linetype = "dashed") +
+  geom_point(size = 3, stroke = 0.9, na.rm = TRUE) +
+  facet_wrap(~ panel, ncol = 3) +
+  scale_colour_manual(values = fam_col, name = "Method family") +
+  scale_shape_manual(values = fam_shape, name = "Method family") +
+  labs(x = NULL,
+       y = expression(-log[10](italic(p))),
+       caption = paste0("Solid line: complete data; dashed line: \u03B1 = ", alpha,
+                        ". Higher values indicate stronger evidence for the group \u00D7 Zeitpunkt interaction\n",
+                        "(one real data set, so no replication intervals).")) +
+  theme_bw(base_size = 12) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        legend.position = "bottom",
+        strip.background = element_rect(fill = "grey92", colour = NA),
+        plot.caption = element_text(hjust = 0, size = 9))
+```
+
+```{r decision-note}
+n_changed_dec <- sum(grepl("^changed", cmp$decision))
+n_failed      <- sum(cmp$decision == "failed")
+```
+
+The significance decision at α = `r alpha` differs from the complete data in `r n_changed_dec` of `r nrow(cmp)` method × threshold combinations (`r n_failed` failed).
+
+```{r decision-changes}
+chg <- cmp %>%
+  filter(grepl("^changed|failed", decision)) %>%
+  transmute(Method = as.character(method), Threshold = as.character(pct),
+            p = p, Decision = decision)
+if (nrow(chg) > 0) kable(chg, digits = 4, caption = "Combinations with a changed decision")
+```
+
+## R² difference to the complete data
+
+Complete-data R² of the interaction: `r round(ref_rsq, 4)`. Positive values mean the method overestimates the interaction effect size.
+
+```{r rsq-diff-table}
+tab_drsq <- cmp %>%
+  select(method, pct, d_rsq) %>%
+  pivot_wider(names_from = pct, values_from = d_rsq) %>%
+  mutate(method = as.character(method))
+
+kable(as.data.frame(tab_drsq), digits = 4,
+      caption = "R² (method) − R² (complete data)")
+```
+
+```{r rsq-diff-plot}
+ggplot(plot_df, aes(x = label, y = d_rsq, colour = family, shape = family)) +
+  geom_hline(yintercept = 0, colour = "grey30") +
+  geom_point(size = 3, stroke = 0.9, na.rm = TRUE) +
+  facet_wrap(~ panel, ncol = 3) +
+  scale_colour_manual(values = fam_col, name = "Method family") +
+  scale_shape_manual(values = fam_shape, name = "Method family") +
+  coord_cartesian(ylim=c(-0.05, 0.05))+
+  labs(x = NULL,
+       y = expression("Bias in " * R^2 * " (method \u2212 complete data)"),
+       caption = paste0("Points are the difference in the R\u00B2 of the group \u00D7 Zeitpunkt interaction between each method and the complete data\n",
+                        "(one real data set, so no replication intervals). Positive values indicate overestimation of the interaction effect size.")) +
+  theme_bw(base_size = 12) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        legend.position = "bottom",
+        strip.background = element_rect(fill = "grey92", colour = NA),
+        plot.caption = element_text(hjust = 0, size = 9))
+```
